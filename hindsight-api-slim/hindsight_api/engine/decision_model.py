@@ -22,6 +22,9 @@ provider's wire format:
 - ``gemini``: Google's Decisions API at ``<base_url>/v1beta/decisions``, keyed with
   ``x-goog-api-key``. System One's questions and answers, keyed the same way; ``input`` (text)
   instead of ``state``, and instructions as one string.
+- ``openrouter``: OpenRouter's Decisions API at ``<base_url>/v1/decisions``, keyed with
+  a Bearer token. Takes the System One request shape (``model``, ``state``, ``questions``)
+  and returns System One-shaped answers.
 """
 
 from __future__ import annotations
@@ -434,9 +437,10 @@ class DecisionModel:
 
     @property
     def takes_images(self) -> bool:
-        """Whether its questions can look at images: System One's ``assets``. OpenAI's Decisions API has
-        none; Gemini's takes images as input parts, not System One's placeholders, which is not wired yet."""
-        return self.provider not in ("openai", "gemini")
+        """Whether its questions can look at images: System One's ``assets``. OpenAI's and OpenRouter's
+        Decisions APIs have none wired here; Gemini's takes images as input parts, not System One's
+        placeholders, which is not wired yet."""
+        return self.provider not in ("openai", "gemini", "openrouter")
 
     @classmethod
     def from_config(cls, config: DecisionModelConfig) -> DecisionModel:
@@ -1033,6 +1037,9 @@ class DecisionModel:
             raw = await self._post("/v1beta/decisions", body, headers)
             return _from_gemini(_GeminiResponse.model_validate(raw))
 
+        if self.provider == "openrouter" and assets:
+            raise ValueError("the openrouter decision model takes no images here; use a System One provider")
+
         body: dict[str, Any] = {
             "model": self.model,
             "state": state,
@@ -1041,6 +1048,8 @@ class DecisionModel:
         if assets:
             body["assets"] = {name: asset.model_dump() for name, asset in assets.items()}
             headers.update(JEV_IMAGES_HEADER)
+        if self.provider == "openrouter":
+            return DecisionResponse.model_validate(await self._post("/v1/decisions", body, headers))
         if self.provider == "cloudflare":
             raw = await self._post(f"/@cf/cloudflare/{self.model}", body, headers)
             return _CloudflareEnvelope.model_validate(raw).result

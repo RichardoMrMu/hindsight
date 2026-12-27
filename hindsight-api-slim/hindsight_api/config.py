@@ -1884,12 +1884,18 @@ DECISION_MODEL_PROVIDER_DEFAULTS = {
         base_url="https://generativelanguage.googleapis.com",
         max_request_tokens=220_000,
     ),
+    # OpenRouter's Decisions API aggregates decision models under one System One-shaped
+    # /v1/decisions endpoint (defaulting to ~typesafe/jev-latest; 26k fits Jev's 32k window).
+    "openrouter": _DecisionProviderDefaults(
+        model="~typesafe/jev-latest",
+        base_url="https://openrouter.ai/api",
+    ),
 }
 DECISION_MODEL_PROVIDERS = ("none", *DECISION_MODEL_PROVIDER_DEFAULTS)
 # The providers reflect's decision-orchestrated mode and the delta page gate run on
 # (MemoryEngine._reflect_decision_model): the ones measured there. Every provider speaks the same
 # questions through DecisionModel, so this is a list of what was checked, not of what can work.
-REFLECT_DECISION_MODEL_PROVIDERS = frozenset({"hindsight", "typesafe", "cloudflare", "gemini", "openai"})
+REFLECT_DECISION_MODEL_PROVIDERS = frozenset({"hindsight", "typesafe", "cloudflare", "gemini", "openai", "openrouter"})
 DEFAULT_DECISION_MODEL_PROVIDER = "none"
 DEFAULT_DECISION_MODEL_TIMEOUT = 60.0
 DEFAULT_DECISION_MODEL_MAX_CONCURRENT = 24
@@ -4632,6 +4638,7 @@ class HindsightConfig:
 
     # Decision model: the global setup, then per-operation overrides (None = use the global
     # value). Read through decision_model_config(), never field by field.
+    openrouter_api_key: str | None = None
     decision_model_provider: str = DEFAULT_DECISION_MODEL_PROVIDER
     decision_model_api_key: str | None = None
     decision_model_model: str | None = None
@@ -4799,6 +4806,7 @@ class HindsightConfig:
         "xai_oauth_token_path",
         "xai_oauth_base_url",
         # Decision model keys and endpoints, global and per operation
+        "openrouter_api_key",
         "decision_model_api_key",
         "decision_model_base_url",
         "recall_decision_model_api_key",
@@ -6014,6 +6022,7 @@ class HindsightConfig:
             reranker_google_timeout=float(os.getenv(ENV_RERANKER_GOOGLE_TIMEOUT, str(DEFAULT_RERANKER_GOOGLE_TIMEOUT))),
             reranker_members=_parse_reranker_members(),
             # Decision model
+            openrouter_api_key=os.getenv(ENV_OPENROUTER_API_KEY) or None,
             decision_model_provider=os.getenv(ENV_DECISION_MODEL_PROVIDER) or DEFAULT_DECISION_MODEL_PROVIDER,
             decision_model_api_key=os.getenv(ENV_DECISION_MODEL_API_KEY) or None,
             decision_model_model=os.getenv(ENV_DECISION_MODEL_MODEL) or None,
@@ -6917,6 +6926,11 @@ class HindsightConfig:
         if not api_key and provider == "gemini" and self.llm_provider == "gemini":
             # One Google key for both: the LLM's, when that is Gemini too.
             api_key = self.llm_api_key
+        if not api_key and provider == "openrouter":
+            # Shared OpenRouter key first; fall back to the LLM key only when the LLM is OpenRouter too.
+            api_key = self.openrouter_api_key or (
+                self.llm_api_key if (self.llm_provider or "").lower() == "openrouter" else None
+            )
         if not api_key and provider == "hindsight":
             # Imported here: cloud_auth pulls in aiohttp's server, which only this provider needs.
             from .engine.providers.cloud_auth import saved_api_key

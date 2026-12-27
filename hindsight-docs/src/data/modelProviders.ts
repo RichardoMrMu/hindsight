@@ -174,6 +174,7 @@ const decision = fromRows('decision', [
   ['cloudflare', 'Cloudflare Clef', 'clef'],
   ['openai', 'OpenAI Decisions', 'gpt-6-luna', 'openai'],
   ['gemini', 'Gemini Decisions', 'gemini-decision-1', 'gemini'],
+  ['openrouter', 'OpenRouter Decisions', '~typesafe/jev-latest', 'openrouter'],
 ]);
 
 export const MODEL_PROVIDERS: ModelProvider[] = [...llm, ...embeddings, ...reranker, ...decision].map(withBrand);

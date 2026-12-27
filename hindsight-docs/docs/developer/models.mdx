@@ -1820,3 +1820,21 @@ export HINDSIGHT_API_DECISION_MODEL_PROVIDER=gemini
 Otherwise set `HINDSIGHT_API_DECISION_MODEL_API_KEY=your-gemini-key`.
 
 </ProviderSetup>
+
+### OpenRouter Decisions {#decision-openrouter}
+
+The [OpenRouter Decisions API](https://openrouter.ai/docs/guides/features/decisions), `~typesafe/jev-latest` by default (set `HINDSIGHT_API_DECISION_MODEL_MODEL` to pick any OpenRouter decision model). Used by every operation: recall, consolidation, reflect and pages. Images are not sent to it.
+
+<ProviderSetup>
+
+With `HINDSIGHT_API_OPENROUTER_API_KEY` set, or OpenRouter as your LLM too, one key serves all roles:
+
+```bash
+export HINDSIGHT_API_LLM_PROVIDER=openrouter
+export HINDSIGHT_API_LLM_API_KEY=your-openrouter-key
+export HINDSIGHT_API_DECISION_MODEL_PROVIDER=openrouter
+```
+
+Otherwise set `HINDSIGHT_API_DECISION_MODEL_API_KEY=your-openrouter-key` (or `HINDSIGHT_API_OPENROUTER_API_KEY`).
+
+</ProviderSetup>

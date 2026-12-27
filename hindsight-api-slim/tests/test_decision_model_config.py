@@ -10,7 +10,7 @@ import pytest
 from aiohttp import web
 from PIL import Image
 
-from hindsight_api.config import DecisionModelConfig, HindsightConfig
+from hindsight_api.config import REFLECT_DECISION_MODEL_PROVIDERS, DecisionModelConfig, HindsightConfig
 from hindsight_api.engine.aiohttp_session import UpstreamHTTPError
 from hindsight_api.engine.decision_model import (
     MAX_REQUEST_BYTES,
@@ -180,7 +180,7 @@ def test_keys_and_endpoints_are_credentials():
     for prefix in ("", "recall_", "reflect_", "consolidation_"):
         assert f"{prefix}decision_model_api_key" in credentials
         assert f"{prefix}decision_model_base_url" in credentials
-    assert {"kb_reranker_api_key", "kb_reranker_url"} <= credentials
+    assert {"kb_reranker_api_key", "kb_reranker_url", "openrouter_api_key"} <= credentials
 
 
 _QUESTIONS = {
@@ -270,10 +270,11 @@ def test_no_picture_is_shown_without_vision_or_to_a_model_that_takes_none():
     assert _client("typesafe", "https://example.invalid", "m").shown([_png()]) == {}
     assert _client("openai", "https://example.invalid", "m", vision=True).shown([_png()]) == {}
     assert _client("gemini", "https://example.invalid", "m", vision=True).shown([_png()]) == {}
+    assert _client("openrouter", "https://example.invalid", "m", vision=True).shown([_png()]) == {}
 
 
 @pytest.mark.parametrize("flag", ["HINDSIGHT_API_LLM_SEND_BANK_AS_USER", "HINDSIGHT_API_RERANKER_SEND_BANK_AS_HEADER"])
-@pytest.mark.parametrize("provider", ["typesafe", "cloudflare", "openai", "gemini"])
+@pytest.mark.parametrize("provider", ["typesafe", "cloudflare", "openai", "gemini", "openrouter"])
 async def test_every_decision_request_names_its_bank_when_attribution_is_on(monkeypatch, provider, flag):
     """A gateway books decision-model spend per bank like the LLM's and the reranker's (#6554):
     any request (here a plain ask, as triage and the page gate send) carries the bank header
@@ -379,7 +380,7 @@ async def test_a_question_looking_at_an_image_goes_alone_with_its_image():
     assert [(set(body["questions"]), header) for body, header in seen if "assets" not in body] == [({"m1", "m2"}, None)]
 
 
-@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("provider", ["openai", "gemini", "openrouter"])
 async def test_openai_and_gemini_take_no_images(provider):
     with pytest.raises(ValueError, match="no images"):
         await _client(provider, "http://unused", "m").ask(
@@ -474,6 +475,107 @@ def test_gemini_does_not_borrow_another_providers_llm_key(monkeypatch):
     }
     with pytest.raises(ValueError, match="HINDSIGHT_API_DECISION_MODEL_API_KEY"):
         _config(monkeypatch, env).decision_model_config("recall")
+
+
+async def test_openrouter_posts_system_one_to_the_decisions_api_and_reads_its_answers():
+    """OpenRouter's Decisions API (#7923): System One body posted to /v1/decisions with
+    Bearer auth; extra response metadata (id, provider, usage.cost) is ignored."""
+    reply = {
+        "id": "dec-or-123",
+        "model": "typesafe/jev-1.16",
+        "provider": "TypeSafe",
+        "answers": _SYSTEM_ONE_ANSWERS["answers"],
+        "usage": {**_SYSTEM_ONE_ANSWERS["usage"], "cost": 0.000005838},
+    }
+    upstream = _Upstream(reply=reply)
+    async with stub_server(upstream.handle) as base_url:
+        answer = await _client("openrouter", base_url + "/", "~typesafe/jev-latest").ask(
+            {"ticket": "Checkout is down"}, _QUESTIONS, scope="decision_test"
+        )
+
+    assert answer == _EXPECTED
+    assert upstream.paths == ["/v1/decisions"]
+    assert upstream.auth == ["Bearer k"]
+    assert upstream.bodies == [
+        {"model": "~typesafe/jev-latest", "state": {"ticket": "Checkout is down"}, "questions": _SYSTEM_ONE_QUESTIONS}
+    ]
+
+
+def test_openrouter_defaults_and_key_fallback_precedence(monkeypatch):
+    """One OpenRouter key covers every role; explicit decision key > shared OpenRouter key > OpenRouter LLM key."""
+    llm_env = {
+        "HINDSIGHT_API_DECISION_MODEL_PROVIDER": "openrouter",
+        "HINDSIGHT_API_LLM_PROVIDER": "openrouter",
+        "HINDSIGHT_API_LLM_API_KEY": "llm-or-key",
+    }
+    reflect = _config(monkeypatch, llm_env).decision_model_config("reflect")
+    assert reflect is not None
+    assert (reflect.provider, reflect.model, reflect.base_url, reflect.api_key, reflect.tokenizer) == (
+        "openrouter",
+        "~typesafe/jev-latest",
+        "https://openrouter.ai/api",
+        "llm-or-key",
+        None,
+    )
+
+    # Shared HINDSIGHT_API_OPENROUTER_API_KEY overrides LLM key and works even when LLM is another provider.
+    shared_env = {
+        "HINDSIGHT_API_DECISION_MODEL_PROVIDER": "openrouter",
+        "HINDSIGHT_API_OPENROUTER_API_KEY": "shared-or-key",
+        "HINDSIGHT_API_LLM_PROVIDER": "openai",
+        "HINDSIGHT_API_LLM_API_KEY": "openai-key",
+    }
+    assert _config(monkeypatch, shared_env).decision_model_config("recall").api_key == "shared-or-key"
+
+    # Explicit global and per-operation decision-model keys take highest precedence.
+    assert (
+        _config(monkeypatch, {**shared_env, "HINDSIGHT_API_DECISION_MODEL_API_KEY": "own-decision-key"})
+        .decision_model_config("recall")
+        .api_key
+        == "own-decision-key"
+    )
+    assert (
+        _config(
+            monkeypatch,
+            {
+                **shared_env,
+                "HINDSIGHT_API_DECISION_MODEL_API_KEY": "own-decision-key",
+                "HINDSIGHT_API_REFLECT_DECISION_MODEL_API_KEY": "reflect-or-key",
+            },
+        )
+        .decision_model_config("reflect")
+        .api_key
+        == "reflect-or-key"
+    )
+
+
+def test_openrouter_does_not_borrow_another_providers_llm_key(monkeypatch):
+    env = {
+        "HINDSIGHT_API_DECISION_MODEL_PROVIDER": "openrouter",
+        "HINDSIGHT_API_LLM_PROVIDER": "openai",
+        "HINDSIGHT_API_LLM_API_KEY": "openai-key",
+    }
+    with pytest.raises(ValueError, match="HINDSIGHT_API_DECISION_MODEL_API_KEY"):
+        _config(monkeypatch, env).decision_model_config("recall")
+
+
+def test_openrouter_is_enabled_for_reflect_and_isolates_per_operation_provider_keys(monkeypatch):
+    assert "openrouter" in REFLECT_DECISION_MODEL_PROVIDERS
+    # Per-operation switch from global typesafe to openrouter must not borrow typesafe's key,
+    # and does pick up the shared HINDSIGHT_API_OPENROUTER_API_KEY.
+    env = {
+        **_GLOBAL,
+        "HINDSIGHT_API_REFLECT_DECISION_MODEL_PROVIDER": "openrouter",
+        "HINDSIGHT_API_OPENROUTER_API_KEY": "shared-or-key",
+    }
+    reflect = _config(monkeypatch, env).decision_model_config("reflect")
+    assert reflect is not None
+    assert (reflect.provider, reflect.api_key, reflect.model, reflect.base_url) == (
+        "openrouter",
+        "shared-or-key",
+        "~typesafe/jev-latest",
+        "https://openrouter.ai/api",
+    )
 
 
 async def test_cloudflare_posts_system_one_to_the_workers_ai_model_and_unwraps_the_envelope():
