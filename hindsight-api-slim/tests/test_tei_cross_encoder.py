@@ -504,6 +504,155 @@ class TestRemoteTEICrossEncoderConfig:
         clear_config_cache()
 
 
+class TestRemoteTEICrossEncoderAttemptTimeout:
+    """Whole-attempt deadline covering init, retries, and multi-batch scoring (#7916)."""
+
+    @pytest.mark.asyncio
+    async def test_attempt_timeout_caps_multi_batch_queueing(self):
+        """Even when each HTTP batch is well below per-request timeout, queued batches
+        exceeding attempt_timeout fail fast cleanly and mark the error transient."""
+
+        async def slow_batch() -> None:
+            await asyncio.sleep(0.12)
+
+        # 6 batches with max_concurrent=1 -> ~0.72s total, far above attempt_timeout=0.25s,
+        # while per-request timeout=5.0s would never fire.
+        pairs = [("Query", f"Doc {i}") for i in range(6)]
+
+        async with stub_server(rerank_handler(constant_scores, before=slow_batch)) as base_url:
+            encoder = ready_encoder(
+                base_url,
+                timeout=5.0,
+                attempt_timeout=0.25,
+                batch_size=1,
+                max_concurrent=1,
+                max_retries=0,
+            )
+            start = time.monotonic()
+            with pytest.raises(RuntimeError, match="attempt timed out") as exc_info:
+                await encoder.predict(pairs)
+            elapsed = time.monotonic() - start
+
+        assert elapsed < 0.55, f"Whole-attempt deadline did not bound multi-batch run ({elapsed:.2f}s)"
+        assert isinstance(exc_info.value.__cause__, TimeoutError)
+        assert is_transient_remote_error(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_attempt_timeout_caps_retry_loop_on_overload(self):
+        """Repeated 503/429 retries must stop once attempt_timeout expires."""
+        attempts = 0
+
+        async def overloaded(request: web.Request) -> web.StreamResponse:
+            nonlocal attempts
+            attempts += 1
+            return web.json_response({"error": "overloaded"}, status=503)
+
+        async with stub_server(overloaded) as base_url:
+            encoder = ready_encoder(
+                base_url,
+                timeout=5.0,
+                attempt_timeout=0.2,
+                max_retries=5,
+                retry_delay=0.15,
+            )
+            start = time.monotonic()
+            with pytest.raises(RuntimeError, match="attempt timed out"):
+                await encoder.predict([("Query", "Doc 1")])
+            elapsed = time.monotonic() - start
+
+        assert elapsed < 0.5, f"Retry loop outran attempt_timeout ({elapsed:.2f}s)"
+        assert attempts < 6
+
+    @pytest.mark.asyncio
+    async def test_attempt_timeout_caps_slow_initialize(self):
+        """A stalling /info probe is bounded by attempt_timeout."""
+
+        async def stalling_info(request: web.Request) -> web.StreamResponse:
+            await asyncio.sleep(2.0)
+            return web.json_response({"model_id": "slow-model"})
+
+        async with stub_server(stalling_info) as base_url:
+            encoder = RemoteTEICrossEncoder(base_url=base_url, timeout=5.0, attempt_timeout=0.15, max_retries=0)
+            start = time.monotonic()
+            with pytest.raises(RuntimeError, match="Failed to connect to TEI server") as exc_info:
+                await encoder.initialize()
+            elapsed = time.monotonic() - start
+
+        assert elapsed < 0.5
+        assert encoder._model_id is None
+        assert isinstance(exc_info.value.__cause__, TimeoutError)
+
+    @pytest.mark.asyncio
+    async def test_multi_cross_encoder_shares_single_attempt_timeout_across_init_and_predict(self):
+        """In a MultiCrossEncoder chain, lazy init + batch scoring share one attempt_timeout
+        so failover to member 1 stays bounded even when each phase alone is under the cap."""
+        from hindsight_api.engine.cross_encoder import MultiCrossEncoder, RRFPassthroughCrossEncoder
+
+        async def slow_init_and_rerank(request: web.Request) -> web.StreamResponse:
+            await asyncio.sleep(0.16)
+            if request.path == "/info":
+                return web.json_response({"model_id": "slow-model"})
+            body = await request.json()
+            return web.json_response(constant_scores(body))
+
+        async with stub_server(slow_init_and_rerank) as base_url:
+            tei = RemoteTEICrossEncoder(
+                base_url=base_url,
+                timeout=5.0,
+                attempt_timeout=0.24,  # init (0.16s) + rerank (0.16s) = 0.32s > 0.24s
+                max_retries=0,
+            )
+            fallback = RRFPassthroughCrossEncoder()
+            chain = MultiCrossEncoder([tei, fallback])
+            # Do NOT pre-initialize chain: exercise lazy init + predict inside one attempt.
+            start = time.monotonic()
+            scores = await chain.predict([("Query", "Doc 1"), ("Query", "Doc 2")])
+            elapsed = time.monotonic() - start
+
+        assert elapsed < 0.5, f"Failover chain exceeded shared attempt_timeout ({elapsed:.2f}s)"
+        assert len(scores) == 2
+        assert chain.provider_name == "rrf"
+
+    def test_attempt_timeout_env_wiring_and_validation(self):
+        """Primary and indexed TEI_ATTEMPT_TIMEOUT env vars wire through; 0 disables; negative raises."""
+        import os
+
+        from hindsight_api.config import HindsightConfig, clear_config_cache
+        from hindsight_api.engine.cross_encoder import MultiCrossEncoder, create_cross_encoder_from_env
+
+        with patch.dict(
+            os.environ,
+            {
+                "HINDSIGHT_API_RERANKER_PROVIDER": "tei",
+                "HINDSIGHT_API_RERANKER_TEI_URL": "http://primary:9000",
+                "HINDSIGHT_API_RERANKER_TEI_ATTEMPT_TIMEOUT": "4.5",
+                "HINDSIGHT_API_RERANKER_1_PROVIDER": "tei",
+                "HINDSIGHT_API_RERANKER_1_TEI_URL": "http://backup:9000",
+                "HINDSIGHT_API_RERANKER_1_TEI_ATTEMPT_TIMEOUT": "2.25",
+            },
+        ):
+            clear_config_cache()
+            encoder = create_cross_encoder_from_env()
+            assert isinstance(encoder, MultiCrossEncoder)
+            assert isinstance(encoder._members[0], RemoteTEICrossEncoder)
+            assert isinstance(encoder._members[1], RemoteTEICrossEncoder)
+            assert encoder._members[0].attempt_timeout == 4.5
+            assert encoder._members[1].attempt_timeout == 2.25
+
+        # 0 disables the ceiling cleanly.
+        assert RemoteTEICrossEncoder(base_url="http://localhost:8080", attempt_timeout=0).attempt_timeout is None
+        with pytest.raises(ValueError, match="attempt_timeout"):
+            RemoteTEICrossEncoder(base_url="http://localhost:8080", attempt_timeout=-1.0)
+        with pytest.raises(ValueError, match="attempt_timeout"):
+            RemoteTEICrossEncoder(base_url="http://localhost:8080", attempt_timeout=float("nan"))
+
+        with patch.dict(os.environ, {"HINDSIGHT_API_RERANKER_TEI_ATTEMPT_TIMEOUT": "-2.0"}):
+            with pytest.raises(ValueError, match="HINDSIGHT_API_RERANKER_TEI_ATTEMPT_TIMEOUT"):
+                HindsightConfig.from_env()
+
+        clear_config_cache()
+
+
 # ============================================================================
 # TEI Reranker Performance Benchmark Tests
 # ============================================================================

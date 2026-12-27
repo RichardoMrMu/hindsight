@@ -9,6 +9,7 @@ Configuration via environment variables - see hindsight_api.config for all env v
 import asyncio
 import contextvars
 import logging
+import math
 import os
 import threading
 import time
@@ -541,21 +542,34 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
         max_concurrent: int = DEFAULT_RERANKER_TEI_MAX_CONCURRENT,
         max_retries: int = 3,
         retry_delay: float = 0.5,
+        attempt_timeout: float | None = None,
     ):
         """
         Initialize remote TEI cross-encoder client.
 
         Args:
             base_url: Base URL of the TEI server (e.g., "http://localhost:8080")
-            timeout: Request timeout in seconds (default: 30.0)
+            timeout: Per-request HTTP timeout in seconds (default: 30.0)
             batch_size: Maximum batch size for rerank requests (default: 128)
             max_concurrent: Maximum concurrent requests for backpressure (default: 8).
                            This is a GLOBAL limit across all parallel recall operations.
             max_retries: Maximum number of retries for failed requests (default: 3)
             retry_delay: Initial delay between retries in seconds, doubles each retry (default: 0.5)
+            attempt_timeout: Optional whole-attempt wall-clock deadline in seconds covering
+                           initialization, retries, and multi-batch scoring (None or 0 disables).
         """
+        if attempt_timeout is not None:
+            if (
+                isinstance(attempt_timeout, bool)
+                or not isinstance(attempt_timeout, (int, float))
+                or not math.isfinite(attempt_timeout)
+                or attempt_timeout < 0
+            ):
+                raise ValueError(f"attempt_timeout must be a finite number >= 0, got {attempt_timeout!r}")
+            attempt_timeout = None if attempt_timeout == 0 else float(attempt_timeout)
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.attempt_timeout = attempt_timeout
         self.batch_size = batch_size
         self.max_concurrent = max_concurrent
         self.max_retries = max_retries
@@ -682,11 +696,13 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
         # Use a temporary semaphore for initialization
         init_semaphore = asyncio.Semaphore(1)
         try:
-            info = await self._async_request_with_retry(init_semaphore, "GET", f"{self.base_url}/info")
+            async with asyncio.timeout(self.attempt_timeout):
+                info = await self._async_request_with_retry(init_semaphore, "GET", f"{self.base_url}/info")
             self._model_id = info.get("model_id", "unknown")
             logger.info(f"Reranker: TEI provider initialized (model: {self._model_id})")
         except (aiohttp.ClientError, UpstreamHTTPError, TimeoutError) as e:
-            raise RuntimeError(f"Failed to connect to TEI server at {self.base_url}: {e}") from e
+            detail = str(e) or f"attempt timed out after {self.attempt_timeout}s"
+            raise RuntimeError(f"Failed to connect to TEI server at {self.base_url}: {detail}") from e
 
     async def _rerank_query_group(
         self,
@@ -744,7 +760,11 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
         semaphore = cast(CrossLoopSemaphore, RemoteTEICrossEncoder._global_semaphore)
 
         tasks = [self._rerank_query_group(semaphore, query, texts) for query, _, texts in tasks_info]
-        results = await asyncio.gather(*tasks)
+        try:
+            async with asyncio.timeout(self.attempt_timeout):
+                results = await asyncio.gather(*tasks)
+        except TimeoutError as e:
+            raise RuntimeError(f"TEI rerank attempt timed out after {self.attempt_timeout}s") from e
 
         # Map scores back to original positions
         for (_, indices, _), result_scores in zip(tasks_info, results):
@@ -2362,22 +2382,30 @@ class MultiCrossEncoder(CrossEncoderModel):
         order = sorted(range(len(self._members)), key=lambda i: self._benched_until[i] > now)
         for position, index in enumerate(order):
             member = self._members[index]
+            member_attempt_timeout = getattr(member, "attempt_timeout", None)
+            deadline_budget = member_attempt_timeout if member_attempt_timeout and member_attempt_timeout > 0 else None
             try:
-                if not self._ready[index]:
-                    await self._ensure_member_ready(index)
-                scores = await member.predict(pairs)
-                if len(scores) != len(pairs):
-                    raise RuntimeError(f"returned {len(scores)} scores for {len(pairs)} pairs")
+                async with asyncio.timeout(deadline_budget):
+                    if not self._ready[index]:
+                        await self._ensure_member_ready(index)
+                    scores = await member.predict(pairs)
+                    if len(scores) != len(pairs):
+                        raise RuntimeError(f"returned {len(scores)} scores for {len(pairs)} pairs")
             except Exception as e:  # noqa: BLE001 - re-raised below if no member answers
                 last_exc = e
                 self._benched_until[index] = time.monotonic() + self.MEMBER_COOLDOWN_SECONDS
                 remaining = len(order) - position - 1
+                err_text = str(e) or (
+                    f"attempt timed out after {deadline_budget}s"
+                    if isinstance(e, TimeoutError) and deadline_budget is not None
+                    else type(e).__name__
+                )
                 logger.warning(
                     "[RECALL %s] Reranker member %d (%s) failed: %s%s",
                     recall_log_id.get() or "-",
                     index,
                     member.provider_name,
-                    e,
+                    err_text,
                     f"; trying next member ({remaining} left)" if remaining else "; no members left",
                 )
                 continue
@@ -2465,6 +2493,7 @@ def _create_cross_encoder_backend(member: RerankerMemberConfig) -> CrossEncoderM
             timeout=member.tei_http_timeout,
             batch_size=member.tei_batch_size,
             max_concurrent=member.tei_max_concurrent,
+            attempt_timeout=member.tei_attempt_timeout,
         )
     elif provider == "local":
         local = LocalSTCrossEncoder(

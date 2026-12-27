@@ -7,6 +7,7 @@ All environment variables and their defaults are defined here.
 import importlib.util
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -749,6 +750,7 @@ ENV_RERANKER_TEI_URL = "HINDSIGHT_API_RERANKER_TEI_URL"
 ENV_RERANKER_TEI_BATCH_SIZE = "HINDSIGHT_API_RERANKER_TEI_BATCH_SIZE"
 ENV_RERANKER_TEI_MAX_CONCURRENT = "HINDSIGHT_API_RERANKER_TEI_MAX_CONCURRENT"
 ENV_RERANKER_TEI_HTTP_TIMEOUT = "HINDSIGHT_API_RERANKER_TEI_HTTP_TIMEOUT"
+ENV_RERANKER_TEI_ATTEMPT_TIMEOUT = "HINDSIGHT_API_RERANKER_TEI_ATTEMPT_TIMEOUT"
 ENV_RERANKER_COHERE_TIMEOUT = "HINDSIGHT_API_RERANKER_COHERE_TIMEOUT"
 ENV_RERANKER_COHERE_MAX_CONCURRENT = "HINDSIGHT_API_RERANKER_COHERE_MAX_CONCURRENT"
 ENV_RERANKER_OPENROUTER_TIMEOUT = "HINDSIGHT_API_RERANKER_OPENROUTER_TIMEOUT"
@@ -1583,6 +1585,7 @@ DEFAULT_RERANKER_LOCAL_TIMEOUT = 300.0
 DEFAULT_RERANKER_TEI_BATCH_SIZE = 128
 DEFAULT_RERANKER_TEI_MAX_CONCURRENT = 8
 DEFAULT_RERANKER_TEI_HTTP_TIMEOUT = 30.0  # HTTP timeout for TEI reranker requests (seconds)
+DEFAULT_RERANKER_TEI_ATTEMPT_TIMEOUT: float | None = None  # Whole-attempt deadline for TEI (None/0 = disabled)
 # HTTP timeout (seconds) for remote rerank providers. Defaults match the previous
 # hardcoded constructor defaults so unset envs keep current behavior.
 DEFAULT_RERANKER_COHERE_TIMEOUT = 60.0
@@ -3439,6 +3442,7 @@ class RerankerMemberConfig:
     tei_batch_size: int
     tei_max_concurrent: int
     tei_http_timeout: float
+    tei_attempt_timeout: float | None
     # cohere
     cohere_api_key: str | None
     cohere_model: str
@@ -3561,6 +3565,19 @@ def _member_opt_float(base: str, suffix: str, default: float | None) -> float | 
         raise ValueError(f"Invalid {base}{suffix}: expected a number, got {raw!r}") from e
 
 
+def _parse_optional_non_negative_float(raw: str | None, env_name: str) -> float | None:
+    """Parse an optional non-negative finite float env var (empty or 0 disables)."""
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = float(raw)
+    except ValueError as e:
+        raise ValueError(f"Invalid {env_name}: expected a number, got {raw!r}") from e
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"Invalid {env_name}: must be a finite number >= 0, got {raw!r}")
+    return None if value == 0 else value
+
+
 def _member_float(base: str, suffix: str, default: float) -> float:
     raw = os.getenv(base + suffix)
     if raw is None or not raw.strip():
@@ -3614,6 +3631,9 @@ def _parse_reranker_members() -> list[RerankerMemberConfig]:
                 tei_batch_size=_member_int(base, "TEI_BATCH_SIZE", DEFAULT_RERANKER_TEI_BATCH_SIZE),
                 tei_max_concurrent=_member_int(base, "TEI_MAX_CONCURRENT", DEFAULT_RERANKER_TEI_MAX_CONCURRENT),
                 tei_http_timeout=_member_float(base, "TEI_HTTP_TIMEOUT", DEFAULT_RERANKER_TEI_HTTP_TIMEOUT),
+                tei_attempt_timeout=_parse_optional_non_negative_float(
+                    os.getenv(base + "TEI_ATTEMPT_TIMEOUT"), base + "TEI_ATTEMPT_TIMEOUT"
+                ),
                 cohere_api_key=_member_opt_str(base, "COHERE_API_KEY"),
                 cohere_model=_member_str(base, "COHERE_MODEL", DEFAULT_RERANKER_COHERE_MODEL),
                 cohere_base_url=_member_opt_str(base, "COHERE_BASE_URL"),
@@ -4135,6 +4155,7 @@ class HindsightConfig:
     reranker_tei_batch_size: int
     reranker_tei_max_concurrent: int
     reranker_tei_http_timeout: float
+    reranker_tei_attempt_timeout: float | None
     reranker_max_candidates: int
     # Per-budget override of reranker_max_candidates (0 = fall back to reranker_max_candidates).
     reranker_max_candidates_low: int
@@ -4960,6 +4981,7 @@ class HindsightConfig:
             tei_batch_size=self.reranker_tei_batch_size,
             tei_max_concurrent=self.reranker_tei_max_concurrent,
             tei_http_timeout=self.reranker_tei_http_timeout,
+            tei_attempt_timeout=self.reranker_tei_attempt_timeout,
             cohere_api_key=self.reranker_cohere_api_key,
             cohere_model=self.reranker_cohere_model,
             cohere_base_url=self.reranker_cohere_base_url,
@@ -5862,6 +5884,9 @@ class HindsightConfig:
             ),
             reranker_tei_http_timeout=float(
                 os.getenv(ENV_RERANKER_TEI_HTTP_TIMEOUT, str(DEFAULT_RERANKER_TEI_HTTP_TIMEOUT))
+            ),
+            reranker_tei_attempt_timeout=_parse_optional_non_negative_float(
+                os.getenv(ENV_RERANKER_TEI_ATTEMPT_TIMEOUT), ENV_RERANKER_TEI_ATTEMPT_TIMEOUT
             ),
             reranker_max_candidates=int(os.getenv(ENV_RERANKER_MAX_CANDIDATES, str(DEFAULT_RERANKER_MAX_CANDIDATES))),
             reranker_max_candidates_low=int(
