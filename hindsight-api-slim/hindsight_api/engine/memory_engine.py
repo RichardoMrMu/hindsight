@@ -20465,6 +20465,8 @@ class MemoryEngine(MemoryEngineInterface):
         # markdown if either the structuring or the LLM op call fails.
         from .reflect.delta_ops import (
             apply_operations,
+            excessive_delta_shrink,
+            partially_shown_section_ids,
             request_delta_operations,
         )
         from .reflect.prompts import (
@@ -20548,7 +20550,10 @@ class MemoryEngine(MemoryEngineInterface):
                             max_completion_tokens=get_config().reflect_max_completion_tokens,
                             temperature=get_config().llm_temperature_mental_model_refresh,
                         )
-                        unsay_outcome = apply_operations(current_doc, unsay_ops.operations)
+                        unsay_protected = partially_shown_section_ids(current_doc, unsay_prompt)
+                        unsay_outcome = apply_operations(
+                            current_doc, unsay_ops.operations, protected_section_ids=unsay_protected
+                        )
                         retraction_operations = MentalModelDeltaOperations(
                             applied=unsay_outcome.applied, skipped=unsay_outcome.skipped
                         )
@@ -20647,51 +20652,30 @@ class MemoryEngine(MemoryEngineInterface):
                 # blind spot that made #3421's failures impossible to diagnose after
                 # the fact. Wrapping it here attributes them to the refresh (bank +
                 # operation + mental_model_id), same as every other pipeline call.
+                pre_delta_content = render_document(current_doc)
+                protected_sections = partially_shown_section_ids(current_doc, user_prompt)
+                reflect_response_payload["document_chars_before"] = len(pre_delta_content)
                 delta_llm = await _op_llm()
                 try:
-                    # Structured-output call, following the retain extraction path:
-                    # ``request_delta_operations`` sends the schema, resolves
-                    # ``strict_schema`` from reflect's own flag, and sets
-                    # ``skip_validation`` so the op-by-op parser sees the raw JSON —
-                    # for this call and the retraction pass alike (the retraction pass
-                    # once ran without a schema, #6569). A reply that misses the schema is
-                    # refused whole and asked for again with the errors attached —
-                    # ``request_delta_operations`` owns that, for this call and the
-                    # retraction pass alike. It also samples once more a reply that
-                    # runs to the output cap, a repetition loop rather than a long
-                    # answer (#6265).
-                    #
-                    # This was a text-mode call until #3901: pydantic renders the
-                    # eight-op discriminated union as ``oneOf`` + ``discriminator``,
-                    # which OpenAI's strict subset rejects and the Gemini SDK refuses
-                    # to even serialize, so no schema could be sent and the prompt was
-                    # the only description of the payload the model got. Providers are
-                    # now handed the union as ``anyOf`` (``provider_json_schema``),
-                    # which both accept.
-                    #
-                    # The transport cap is the decoupled ``reflect_max_completion_tokens``
-                    # (uncapped by default), NOT ``delta_max_tokens``. On thinking models
-                    # the provider's output budget is spent on reasoning tokens first, so
-                    # capping at the document-sized ``delta_max_tokens`` truncates the ops
-                    # JSON mid-string; at temperature 0 that malformed output is
-                    # deterministic, so ``parse_delta_operation_list`` then fails
-                    # identically on every retry and the model wedges (#3421). This is the
-                    # same decoupling reflect's synthesis got in #3365/#3389 — the
-                    # document-length budget lives in the prompt (``max_output_tokens``
-                    # above), never in the transport cap.
                     op_list = await request_delta_operations(
                         delta_llm,
                         system_prompt=STRUCTURED_DELTA_SYSTEM_PROMPT,
                         user_prompt=user_prompt,
                         scope="mental_model_delta_ops",
                         document=current_doc,
+                        protected_section_ids=protected_sections,
+                        enforce_shrink_limit=True,
                         max_completion_tokens=get_config().reflect_max_completion_tokens,
                         temperature=get_config().llm_temperature_mental_model_refresh,
                     )
-                    apply_outcome = apply_operations(current_doc, op_list.operations)
+                    apply_outcome = apply_operations(
+                        current_doc, op_list.operations, protected_section_ids=protected_sections
+                    )
                     delta_operations = MentalModelDeltaOperations(
                         applied=apply_outcome.applied, skipped=apply_outcome.skipped
                     )
+                    candidate_delta_content = render_document(apply_outcome.document)
+                    shrink_reason = excessive_delta_shrink(len(pre_delta_content), len(candidate_delta_content))
                     if op_list.operations and not apply_outcome.applied:
                         # Every op the model emitted was rejected (unknown section_id,
                         # index out of range, name collision), so the document is
@@ -20703,15 +20687,26 @@ class MemoryEngine(MemoryEngineInterface):
                             f"[MENTAL_MODELS] Delta refresh for {mental_model_id}: all "
                             f"{len(apply_outcome.skipped)} op(s) were skipped, nothing applied"
                         )
+                        reflect_response_payload["document_chars_after"] = len(pre_delta_content)
                         mode_fallback_reason = "delta_ops_all_skipped"
+                    elif shrink_reason is not None:
+                        # Issue #7918: refuse a single delta edit that wipes a large share
+                        # of the document (after retractions were already applied). Keeping
+                        # the previous document avoids silent mass data loss.
+                        logger.warning(f"[MENTAL_MODELS] Delta refresh for {mental_model_id} refused: {shrink_reason}")
+                        reflect_response_payload["document_chars_after"] = len(pre_delta_content)
+                        reflect_response_payload["document_chars_proposed"] = len(candidate_delta_content)
+                        warnings.append(f"Delta refresh refused ({shrink_reason}). Existing content is preserved.")
+                        mode_fallback_reason = "delta_ops_excessive_shrink"
                     else:
                         final_structured = apply_outcome.document
-                        final_content = render_document(apply_outcome.document)
+                        final_content = candidate_delta_content
                         delta_applied = True
                         # Surfaced rather than enforced: a page that keeps growing past
                         # its budget is a page whose content needs a decision, and that
                         # is visible here instead of only in the byte count.
                         final_tokens = count_prompt_tokens(final_content)
+                        reflect_response_payload["document_chars_after"] = len(final_content)
                         reflect_response_payload["document_tokens"] = final_tokens
                         reflect_response_payload["document_budget"] = doc_max_tokens
                         if final_tokens > doc_max_tokens:

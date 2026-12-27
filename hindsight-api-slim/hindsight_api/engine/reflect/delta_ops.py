@@ -44,6 +44,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, Union, cast
 
@@ -61,10 +62,44 @@ from .structured_doc import (
     make_unique_id,
     normalize_block_text,
     promote_embedded_headings,
+    render_document,
     slugify_heading,
 )
 
 logger = logging.getLogger(__name__)
+
+# Issue #7918: guard against a single non-retraction delta edit wiping most of a page
+# (e.g. when the prompt mentions the page is over max_tokens). Both conditions must
+# hold so small pages and modest bounded trims are never rejected.
+DELTA_MAX_REMOVAL_RATIO = 0.40
+DELTA_MIN_REMOVAL_CHARS = 2_000
+
+
+def partially_shown_section_ids(doc: StructuredDocument, shown_text: str) -> frozenset[str]:
+    """Return section ids whose complete serialized JSON was not shown in ``shown_text``.
+
+    When a long document is truncated to fit the prompt window, any section truncated
+    mid-way or omitted off the end must not be targeted by whole-section replacement
+    or removal, or every unseen block in that section is silently wiped (#7918).
+    """
+    return frozenset(section.id for section in doc.sections if section.model_dump_json() not in shown_text)
+
+
+def excessive_delta_shrink(
+    chars_before: int,
+    chars_after: int,
+    *,
+    max_removal_ratio: float = DELTA_MAX_REMOVAL_RATIO,
+    min_removal_chars: int = DELTA_MIN_REMOVAL_CHARS,
+) -> str | None:
+    """Return a refusal reason if a single delta edit wipes too much of the document."""
+    removed = chars_before - chars_after
+    if chars_before > 0 and removed > min_removal_chars and (removed / chars_before) > max_removal_ratio:
+        return (
+            f"delta edit would remove {removed:,} of {chars_before:,} chars "
+            f"({removed / chars_before:.0%}), exceeding the {max_removal_ratio:.0%} single-refresh removal limit"
+        )
+    return None
 
 
 # Op payloads ---------------------------------------------------------------
@@ -508,6 +543,23 @@ def _unreachable_correction_prompt(
     return "\n".join(lines)
 
 
+def _shrink_correction_prompt(reason: str) -> str:
+    """Follow-up turn when a delta edit would wipe too much of the document (#7918)."""
+    return "\n".join(
+        [
+            "That reply could not be used because it removes too much of the document in a single refresh, "
+            "so nothing you sent has been applied.",
+            "",
+            f"What failed: {reason}.",
+            "",
+            "Send a revised COMPLETE list of minimal, targeted operations that integrate the new supporting "
+            "facts while preserving intact sections and blocks. If the document is over budget, reclaim only "
+            "the stated overage from genuinely superseded or duplicate blocks — never wipe or collapse current "
+            "sections. Emit a single JSON object with one key, ``operations``, and no prose outside it.",
+        ]
+    )
+
+
 async def _call_resampling_a_runaway(
     llm: ConfiguredLLMProvider, messages: list[dict[str, Any]], scope: str, **call_kwargs: Any
 ) -> LLMCallResult:
@@ -532,6 +584,8 @@ async def request_delta_operations(
     user_prompt: str,
     scope: str,
     document: StructuredDocument | None = None,
+    protected_section_ids: Collection[str] = (),
+    enforce_shrink_limit: bool = False,
     **call_kwargs: Any,
 ) -> DeltaOperationList:
     """Ask the model for an operation list, and once more with the errors if it is refused.
@@ -585,9 +639,25 @@ async def request_delta_operations(
     messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
     # On a fallback chain, a reply this would refuse goes to the next member first
     # (#7313); only when every member's reply is refused does the re-ask below run.
-    call_kwargs["accept_reply"] = lambda result: _refusal(result.content, document, scope) is None
+    call_kwargs["accept_reply"] = lambda result: (
+        _refusal(
+            result.content,
+            document,
+            scope,
+            protected_section_ids=protected_section_ids,
+            enforce_shrink_limit=enforce_shrink_limit,
+        )
+        is None
+    )
     first = await _call_resampling_a_runaway(llm, messages, scope, **call_kwargs)
-    correction = _refusal(first.content, document, scope, log=True)
+    correction = _refusal(
+        first.content,
+        document,
+        scope,
+        log=True,
+        protected_section_ids=protected_section_ids,
+        enforce_shrink_limit=enforce_shrink_limit,
+    )
     if correction is None:
         return parse_delta_operation_list(first.content)
     second = await _call_resampling_a_runaway(
@@ -596,12 +666,20 @@ async def request_delta_operations(
     return parse_delta_operation_list(second.content)
 
 
-def _refusal(content: str | None, document: StructuredDocument | None, scope: str, *, log: bool = False) -> str | None:
+def _refusal(
+    content: str | None,
+    document: StructuredDocument | None,
+    scope: str,
+    *,
+    log: bool = False,
+    protected_section_ids: Collection[str] = (),
+    enforce_shrink_limit: bool = False,
+) -> str | None:
     """The correction to send back for a reply that cannot be used, or ``None`` if it can.
 
-    A reply is refused when it misses the schema, or — with ``document`` — when an
-    operation names a section or block the document does not have (see
-    ``request_delta_operations``).
+    A reply is refused when it misses the schema, when an operation names a section or
+    block the document does not have (see ``request_delta_operations``), or — when
+    ``enforce_shrink_limit`` is set — when applying it would wipe too much of the page.
     """
     try:
         op_list = parse_delta_operation_list(content)
@@ -612,22 +690,28 @@ def _refusal(content: str | None, document: StructuredDocument | None, scope: st
         return _correction_prompt(exc, rejected)
     if document is None or not op_list.operations:
         return None
-    outcome = apply_operations(document, op_list.operations)
+    outcome = apply_operations(document, op_list.operations, protected_section_ids=protected_section_ids)
     # With nothing applied, every skip is quoted back; otherwise only the ones a
     # corrected id can fix — an op skipped for its content would be skipped again.
     unreachable = (
         [entry for entry in outcome.skipped if _is_bad_reference(entry)] if outcome.applied else outcome.skipped
     )
-    if not unreachable:
-        return None
-    if log:
-        logger.warning(
-            "[STRUCTURED_DELTA] %s reply refused (%d of %d op(s) reference missing sections/blocks); asking again",
-            scope,
-            len(unreachable),
-            len(op_list.operations),
-        )
-    return _unreachable_correction_prompt(unreachable, document, any_applied=bool(outcome.applied))
+    if unreachable:
+        if log:
+            logger.warning(
+                "[STRUCTURED_DELTA] %s reply refused (%d of %d op(s) reference missing sections/blocks); asking again",
+                scope,
+                len(unreachable),
+                len(op_list.operations),
+            )
+        return _unreachable_correction_prompt(unreachable, document, any_applied=bool(outcome.applied))
+    if enforce_shrink_limit:
+        shrink_reason = excessive_delta_shrink(len(render_document(document)), len(render_document(outcome.document)))
+        if shrink_reason is not None:
+            if log:
+                logger.warning("[STRUCTURED_DELTA] %s reply refused (%s); asking again", scope, shrink_reason)
+            return _shrink_correction_prompt(shrink_reason)
+    return None
 
 
 # Application ---------------------------------------------------------------
@@ -686,14 +770,18 @@ def _is_orphan_table_rows(text: str) -> bool:
 def apply_operations(
     doc: StructuredDocument,
     operations: list[Operation],
+    *,
+    protected_section_ids: Collection[str] = (),
 ) -> AppliedDelta:
     """Apply a list of operations to a document, returning a new document.
 
     The original document is never mutated. Invalid operations (unknown
-    section, unknown block, a block that belongs to another section) are
-    skipped and recorded in ``skipped`` with a ``reason`` string.
+    section, unknown block, a block that belongs to another section, or
+    whole-section wipe/replacement of a section that was truncated in the prompt)
+    are skipped and recorded in ``skipped`` with a ``reason`` string.
     """
     new_doc = doc.model_copy(deep=True)
+    protected = frozenset(protected_section_ids)
     applied: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     # Ids handed out during this batch stay reserved even if the block that
@@ -864,6 +952,13 @@ def apply_operations(
             if idx is None:
                 skip(op, f"unknown section_id: {op.section_id}")
                 continue
+            if op.section_id in protected:
+                skip(
+                    op,
+                    f"section {op.section_id} was truncated in the prompt; refusing remove_section "
+                    "so unseen blocks are not lost",
+                )
+                continue
             new_doc.sections.pop(idx)
             applied.append(_op_summary(op))
             continue
@@ -872,6 +967,13 @@ def apply_operations(
             section = new_doc.section_by_id(op.section_id)
             if section is None:
                 skip(op, f"unknown section_id: {op.section_id}")
+                continue
+            if op.section_id in protected:
+                skip(
+                    op,
+                    f"section {op.section_id} was truncated in the prompt; refusing replace_section_blocks "
+                    "so unseen blocks are not lost",
+                )
                 continue
             section.blocks = [new_block(text) for text in op.blocks if text.strip()]
             applied.append(_op_summary(op))

@@ -233,3 +233,44 @@ def test_a_full_page_still_keeps_the_facts_reserve():
     )
     assert count_prompt_tokens(fitted.facts) >= 24_000 // 8 - 64
     assert count_prompt_tokens(fitted.document_json) + count_prompt_tokens(fitted.facts) <= 24_000
+
+
+def test_delta_prompt_budget_exceeded_states_exact_overage_and_bounded_trim():
+    """#7918: stating only 'make room' caused pages slightly over budget to be cut by >50%."""
+    prompt_over = build_structured_delta_prompt(
+        current_document_json='{"sections": []}',
+        supporting_facts=[{"id": "1", "text": "new fact", "type": "world"}],
+        source_query="topic?",
+        document_tokens=4500,
+        document_budget=4096,
+    )
+    assert "## Document budget (EXCEEDED)" in prompt_over
+    assert "~404 tokens over budget" in prompt_over
+    assert "reclaim about ~404 tokens" in prompt_over
+    assert "4096-token budget" in prompt_over
+
+    # At exact budget equality the document is within budget, not exceeded.
+    prompt_exact = build_structured_delta_prompt(
+        current_document_json='{"sections": []}',
+        supporting_facts=[{"id": "1", "text": "new fact", "type": "world"}],
+        source_query="topic?",
+        document_tokens=4096,
+        document_budget=4096,
+    )
+    assert "## Document budget (EXCEEDED)" not in prompt_exact
+    assert "## Document budget\n" in prompt_exact
+
+    # Truncated prompt warns against whole-section replacement/removal on cut sections.
+    huge_doc = (
+        '{"sections": [{"id": "s1", "heading": "H", "level": 2, "blocks": [{"id": "b1", "text": "'
+        + ("word " * 50_000)
+        + '"}]}]}'
+    )
+    prompt_trunc = build_structured_delta_prompt(
+        current_document_json=huge_doc,
+        supporting_facts=[{"id": "1", "text": "new fact", "type": "world"}],
+        source_query="topic?",
+        max_input_tokens=4000,
+    )
+    assert "truncated to fit the model" in prompt_trunc
+    assert "replace_section_blocks" in prompt_trunc and "remove_section" in prompt_trunc

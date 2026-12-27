@@ -631,3 +631,138 @@ async def test_request_delta_operations_raises_when_the_resample_runs_away_too()
     with pytest.raises(OutputTooLongError):
         await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test")
     assert len(llm.calls) == 2
+
+
+# Issue #7918: truncation protection & excessive-shrink guard -----------------
+
+
+def _large_three_section_doc() -> StructuredDocument:
+    return StructuredDocument(
+        sections=[
+            Section(
+                id="overview",
+                heading="Overview",
+                level=2,
+                blocks=[Block(id="b11111111", text="Short visible overview paragraph.")],
+            ),
+            Section(
+                id="history",
+                heading="History",
+                level=2,
+                blocks=[
+                    Block(id="b22222222", text="Visible entry 1: " + ("alpha " * 80)),
+                    Block(id="b33333333", text="Unseen entry 2: " + ("beta " * 300)),
+                ],
+            ),
+            Section(
+                id="appendix",
+                heading="Appendix",
+                level=2,
+                blocks=[Block(id="b44444444", text="Completely omitted tail: " + ("gamma " * 300))],
+            ),
+        ]
+    )
+
+
+def test_partially_shown_section_ids_detects_truncated_and_dropped_sections():
+    from hindsight_api.engine.reflect.delta_ops import partially_shown_section_ids
+
+    doc = _large_three_section_doc()
+    full_json = doc.model_dump_json()
+    assert partially_shown_section_ids(doc, full_json) == frozenset()
+
+    # Cut mid-way through section "history", after b22222222 but before the end of b33333333.
+    cut_at = full_json.index("Unseen entry 2:") + 30
+    truncated_prompt = f"```json\n{full_json[:cut_at]}\n```"
+    assert partially_shown_section_ids(doc, truncated_prompt) == frozenset({"history", "appendix"})
+
+
+def test_apply_operations_protects_truncated_sections_from_whole_section_wipe():
+    from hindsight_api.engine.reflect.delta_ops import (
+        RemoveSectionOp,
+        ReplaceBlockOp,
+        partially_shown_section_ids,
+    )
+
+    doc = _large_three_section_doc()
+    full_json = doc.model_dump_json()
+    cut_at = full_json.index("Unseen entry 2:") + 30
+    protected = partially_shown_section_ids(doc, full_json[:cut_at])
+    assert protected == frozenset({"history", "appendix"})
+
+    ops = [
+        # Must be refused: whole-section rewrite/removal on truncated sections would wipe unseen blocks.
+        ReplaceSectionBlocksOp(section_id="history", blocks=["Short summary replacing everything."]),
+        RemoveSectionOp(section_id="appendix"),
+        # Must still succeed: surgical block edit on a visible block and whole rewrite on a fully visible section.
+        ReplaceBlockOp(section_id="history", block_id="b22222222", text="Updated visible entry 1."),
+        ReplaceSectionBlocksOp(section_id="overview", blocks=["Updated full overview."]),
+    ]
+    outcome = apply_operations(doc, ops, protected_section_ids=protected)
+    assert len(outcome.applied) == 2
+    assert len(outcome.skipped) == 2
+    assert all("truncated" in entry["reason"] for entry in outcome.skipped)
+    # Unseen block in "history" and entire "appendix" section survived untouched.
+    history = outcome.document.section_by_id("history")
+    assert history is not None
+    assert [b.id for b in history.blocks] == ["b22222222", "b33333333"]
+    assert history.blocks[0].text == "Updated visible entry 1."
+    assert "Unseen entry 2:" in history.blocks[1].text
+    assert outcome.document.section_by_id("appendix") is not None
+    assert outcome.document.section_by_id("overview").blocks[0].text == "Updated full overview."
+
+
+def test_excessive_delta_shrink_guards_large_wipes_but_allows_small_or_bounded_trims():
+    from hindsight_api.engine.reflect.delta_ops import excessive_delta_shrink
+
+    # Real #7918 wipe cases (>40% and >2,000 chars removed): refused.
+    reason = excessive_delta_shrink(80_731, 5_899)
+    assert reason is not None
+    assert "74,832" in reason or "74832" in reason
+    assert excessive_delta_shrink(449_559, 6_085) is not None
+
+    # Bounded trim (<=40%) or small page (<2,000 chars removed): allowed.
+    assert excessive_delta_shrink(10_000, 7_500) is None
+    assert excessive_delta_shrink(1_200, 300) is None
+    assert excessive_delta_shrink(5_000, 5_500) is None
+
+
+async def test_request_delta_operations_retries_when_edit_triggers_excessive_shrink_limit():
+    big_doc = StructuredDocument(
+        sections=[
+            Section(
+                id="notes",
+                heading="Notes",
+                level=2,
+                blocks=[Block(id=f"b0000000{i}", text=f"Entry {i}: " + ("important detail " * 80)) for i in range(6)],
+            )
+        ]
+    )
+    wipe_reply = json.dumps(
+        {"operations": [{"op": "replace_section_blocks", "section_id": "notes", "blocks": ["Tiny summary."]}]}
+    )
+    safe_reply = json.dumps(
+        {"operations": [{"op": "append_block", "section_id": "notes", "text": "New entry appended safely."}]}
+    )
+
+    # With shrink guard on (edit pass): first reply is refused and model gets a corrective retry.
+    llm = _ScriptedLLM(wipe_reply, safe_reply)
+    op_list = await request_delta_operations(
+        llm,
+        system_prompt="sys",
+        user_prompt="usr",
+        scope="test",
+        document=big_doc,
+        enforce_shrink_limit=True,
+    )
+    assert len(llm.calls) == 2
+    assert "single-refresh" in llm.calls[1][3]["content"]
+    assert isinstance(op_list.operations[0], AppendBlockOp)
+
+    # Without shrink guard (default False, e.g. retraction pass): large deletion is permitted.
+    llm_retract = _ScriptedLLM(wipe_reply)
+    retract_ops = await request_delta_operations(
+        llm_retract, system_prompt="sys", user_prompt="usr", scope="test", document=big_doc
+    )
+    assert len(llm_retract.calls) == 1
+    assert isinstance(retract_ops.operations[0], ReplaceSectionBlocksOp)

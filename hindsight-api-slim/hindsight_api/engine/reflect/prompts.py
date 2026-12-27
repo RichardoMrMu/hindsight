@@ -1718,15 +1718,17 @@ def build_structured_delta_prompt(
     # that has actually gone stale.
     document_hint = ""
     if document_budget is not None and document_tokens is not None:
-        if document_tokens >= document_budget:
+        if document_tokens > document_budget:
+            overage = document_tokens - document_budget
             document_hint = (
                 f"\n\n## Document budget (EXCEEDED)\n"
-                f"The document is ~{document_tokens} tokens against a budget of {document_budget}. "
-                "As well as integrating the new facts, make room: remove or merge blocks that are "
-                "superseded, duplicated, or no longer help answer the TOPIC, using remove_block, "
-                "replace_block or replace_section_blocks. Reclaim space from stale content — never "
-                "by dropping the facts you are integrating, and never by summarising a section that "
-                "is still current into a sentence."
+                f"The document is ~{document_tokens} tokens against a budget of {document_budget} "
+                f"(~{overage} tokens over budget). "
+                f"As well as integrating the new facts, trim only what is needed to reclaim about ~{overage} tokens: "
+                "remove or merge blocks that are superseded, duplicated, or no longer help answer the TOPIC, "
+                "using remove_block, replace_block or replace_section_blocks. Do not cut the document well below "
+                f"its {document_budget}-token budget, never drop the facts you are integrating, and never "
+                "summarise a section that is still current into a sentence."
             )
         elif document_tokens >= int(document_budget * 0.8):
             document_hint = (
@@ -1777,7 +1779,9 @@ def build_structured_delta_prompt(
     if fitted.truncated:
         truncation_note = (
             "\n\n*Note: Document or facts were truncated to fit the model "
-            "context window. Prefer minimal, high-leverage operations.*"
+            "context window. Prefer minimal, high-leverage operations. Do not use "
+            "replace_section_blocks or remove_section on any section whose end was "
+            "truncated; edit only visible blocks by block_id.*"
         )
 
     return (
