@@ -206,11 +206,15 @@ def tool_call_messages(turn: int | str, call_id: str, name: str, args: Any, resu
 def turn_messages(
     messages: list[dict[str, Any]], turn: int | str, sent_calls: set[str] = frozenset()
 ) -> list[dict[str, Any]]:
-    """This turn's messages (from its user message on), each with an id derived from the turn and its
-    place in it: sending a turn twice stores it once, and the user message gets the same id the turn
-    start already sent it with. Tool calls in ``sent_calls`` went in live as they ran
-    (``tool_call_messages``) and are left out, along with their results."""
-    start = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=0)
+    """This turn's messages (from its opening user message on), each with an id derived from the turn
+    and its place in it: sending a turn twice stores it once, and the opening user message gets the
+    same id the turn start already sent it with. Mid-turn steer rows (``display_kind == "steer"``)
+    belong to the open turn rather than starting a new one. Tool calls in ``sent_calls`` went in live
+    as they ran (``tool_call_messages``) and are left out, along with their results."""
+    start = max(
+        (i for i, m in enumerate(messages) if m.get("role") == "user" and m.get("display_kind") != "steer"),
+        default=0,
+    )
     out = []
     for k, m in enumerate(messages[start:]):
         if m.get("role") not in ("user", "assistant", "tool", "system"):

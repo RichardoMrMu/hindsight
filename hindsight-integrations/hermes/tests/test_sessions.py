@@ -434,3 +434,92 @@ def test_extra_write_banks_still_get_every_turn_the_session_saves(provider, serv
     assert len(server.bodies) == 1
     assert [r["bank_id"] for r in client.retains] == ["shared"]
     assert "Fix the rounding" in client.retains[0]["items"][0]["content"]
+
+
+def test_a_mid_turn_steer_message_does_not_replace_the_opening_user_message(provider):
+    """A steer message sent while the agent is working is part of the same turn, not a new one (#7919):
+    the opening prompt, tool calls before and after the steer, and every steer stay in the retained
+    turn, while earlier turns stay out."""
+    prior_call = {
+        "id": "c0",
+        "type": "function",
+        "function": {"name": "web_extract", "arguments": '{"url": "https://old.example"}'},
+    }
+    call_before = {
+        "id": "c1",
+        "type": "function",
+        "function": {"name": "web_extract", "arguments": '{"url": "https://a.example"}'},
+    }
+    call_after = {
+        "id": "c2",
+        "type": "function",
+        "function": {"name": "web_extract", "arguments": '{"url": "https://b.example"}'},
+    }
+    transcript = [
+        {"role": "user", "content": "Earlier turn question."},
+        {"role": "assistant", "content": "", "tool_calls": [prior_call]},
+        {"role": "tool", "tool_call_id": "c0", "name": "web_extract", "content": "old"},
+        {"role": "assistant", "content": "Earlier turn reply."},
+        {"role": "user", "content": "Please order the blue towels."},
+        {"role": "assistant", "content": "", "tool_calls": [call_before]},
+        {"role": "tool", "tool_call_id": "c1", "name": "web_extract", "content": "ok"},
+        {"role": "user", "display_kind": "steer", "content": "And leave the porch light on."},
+        {"role": "assistant", "content": "", "tool_calls": [call_after]},
+        {"role": "tool", "tool_call_id": "c2", "name": "web_extract", "content": "ok"},
+        {"role": "user", "display_kind": "steer", "content": "Make sure they are cotton."},
+        {"role": "assistant", "content": "Ordered cotton blue towels, and the light stays on."},
+    ]
+    instance, fake = provider({"sessions_api": False, "bank_id": "team"})
+    instance.sync_turn(
+        "Please order the blue towels.",
+        "Ordered cotton blue towels, and the light stays on.",
+        messages=transcript,
+    )
+    instance.shutdown()
+    saved = fake.retains[0]["items"][0]["content"]
+    retained = json.loads(saved)
+    user_texts = [m["content"] for m in retained if m["role"] == "user"]
+    assert user_texts == [
+        "User: Please order the blue towels.",
+        "User: And leave the porch light on.",
+        "User: Make sure they are cotton.",
+    ]
+    tool_texts = [m["content"] for m in retained if m["role"] == "tool"]
+    assert tool_texts == ["Tool call: web_extract(https://a.example)\nTool call: web_extract(https://b.example)"]
+    assert "Earlier turn" not in saved
+    assert "old.example" not in saved
+
+
+def test_a_mid_turn_steer_preserves_the_opening_turn_and_ids_in_session_mode(provider, server):
+    """In live session mode, the opening user message must keep id ``t<turn>:0`` (matching
+    ``on_turn_start``) so a mid-turn steer does not collide with it or drop earlier steps."""
+    call = {"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
+    transcript = [
+        {"role": "user", "content": "Please order the blue towels."},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "c1", "name": "terminal", "content": "ok"},
+        {"role": "user", "display_kind": "steer", "content": "And leave the porch light on."},
+        {"role": "assistant", "content": "Ordered, and the light stays on."},
+    ]
+    instance, _ = _session_provider(provider, server)
+    instance.on_turn_start(1, "Please order the blue towels.")
+    instance.on_tool_result("terminal", {}, "ok", tool_call_id="c1")
+    instance.sync_turn("Please order the blue towels.", "Ordered, and the light stays on.", messages=transcript)
+    instance.shutdown()
+
+    turn = server.bodies[-1]
+    assert _ids(turn["messages"]) == ["t1:0", "t1:3", "t1:4"]
+    assert turn["messages"][0]["content"] == "Please order the blue towels."
+    assert turn["messages"][1]["content"] == "And leave the porch light on."
+    assert turn["messages"][2]["content"] == "Ordered, and the light stays on."
+
+
+def test_turn_messages_keeps_steer_only_transcript_when_no_opening_user_message_exists():
+    """If a transcript has only a steer row and no earlier non-steer user row, nothing is dropped."""
+    transcript = [
+        {"role": "user", "display_kind": "steer", "content": "Just a steer."},
+        {"role": "assistant", "content": "Handled."},
+    ]
+    out = plugin.sessions.turn_messages(transcript, 1)
+    assert [m["id"] for m in out] == ["t1:0", "t1:1"]
+    assert out[0]["content"] == "Just a steer."

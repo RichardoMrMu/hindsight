@@ -188,6 +188,7 @@ class _TranscriptMessage(BaseModel):
     """One row of the OpenAI-style transcript Hermes passes to ``sync_turn``; other keys ignored."""
 
     role: str = ""
+    display_kind: str | None = None
     tool_calls: List[_ToolCall] = []
 
     @field_validator("tool_calls", mode="before")
@@ -217,9 +218,13 @@ def _format_arguments(arguments: Any) -> str:
 
 def _tool_call_lines(messages: List[Any] | None) -> List[str]:
     """One "Tool call: name(url, ...)" line per tool call the agent made this turn, i.e. after the
-    last user message of Hermes' transcript. Only web addresses are kept; outputs dropped."""
+    opening user message of Hermes' transcript (ignoring mid-turn steer rows). Only web addresses are
+    kept; outputs dropped."""
     transcript = _parse_transcript(messages or [])
-    last_user = max((i for i, m in enumerate(transcript) if m.role == "user"), default=-1)
+    last_user = max(
+        (i for i, m in enumerate(transcript) if m.role == "user" and m.display_kind != "steer"),
+        default=-1,
+    )
     calls = [call.function for m in transcript[last_user + 1 :] if m.role == "assistant" for call in m.tool_calls]
     lines = [f"Tool call: {fn.name}({_format_arguments(fn.arguments)})" for fn in calls[:_MAX_TOOL_CALLS_PER_TURN]]
     if len(calls) > _MAX_TOOL_CALLS_PER_TURN:
