@@ -4869,6 +4869,7 @@ class HindsightConfig:
         "enable_auto_consolidation",
         "consolidation_use_decision_model",
         "consolidation_llm_batch_size",
+        "consolidation_dedup_threshold",
         "consolidation_llm_parallelism",
         "consolidation_max_memories_per_round",
         "consolidation_source_facts_max_tokens",

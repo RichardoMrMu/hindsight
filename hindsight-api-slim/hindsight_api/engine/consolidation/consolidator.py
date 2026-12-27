@@ -1422,6 +1422,7 @@ class _ConsolidationStrategy:
     max_observations_per_scope: int | None = None
     consolidation_source_facts_max_tokens: int | None = None
     consolidation_source_facts_max_tokens_per_observation: int | None = None
+    consolidation_dedup_threshold: float | None = None
 
     def claims(self, fact_tags: list[str]) -> bool:
         return any(pattern.matches(fact_tags) for pattern in self.scopes)
@@ -1458,9 +1459,25 @@ def _parse_consolidation_strategies(raw: Any) -> list[_ConsolidationStrategy]:
             # bool is an int subclass — reject True/False masquerading as a number.
             if isinstance(value, int) and not isinstance(value, bool):
                 ints[name] = value
-        if mission is None and not ints:
+        raw_dedup = entry.get("consolidation_dedup_threshold")
+        dedup_threshold: float | None = None
+        if (
+            isinstance(raw_dedup, (int, float))
+            and not isinstance(raw_dedup, bool)
+            and math.isfinite(raw_dedup)
+            and 0.0 <= raw_dedup <= 1.0
+        ):
+            dedup_threshold = float(raw_dedup)
+        if mission is None and not ints and dedup_threshold is None:
             continue
-        strategies.append(_ConsolidationStrategy(scopes=scopes, observations_mission=mission, **ints))
+        strategies.append(
+            _ConsolidationStrategy(
+                scopes=scopes,
+                observations_mission=mission,
+                consolidation_dedup_threshold=dedup_threshold,
+                **ints,
+            )
+        )
     return strategies
 
 
@@ -1536,6 +1553,7 @@ def _config_for_scope(config: Any, fact_tags: list[str]) -> Any:
             "observations_mission",
             "consolidation_source_facts_max_tokens",
             "consolidation_source_facts_max_tokens_per_observation",
+            "consolidation_dedup_threshold",
         ):
             value = getattr(strategy, name)
             if value is not None:

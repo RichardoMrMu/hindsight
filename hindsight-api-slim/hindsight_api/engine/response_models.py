@@ -6,6 +6,7 @@ API response models should be kept separate and convert from these core models t
 API stability even if internal models change.
 """
 
+import math
 import unicodedata
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -925,6 +926,27 @@ class ConsolidationStrategySpec(BaseModel):
     max_observations_per_scope: int | None = None
     consolidation_source_facts_max_tokens: int | None = None
     consolidation_source_facts_max_tokens_per_observation: int | None = None
+    consolidation_dedup_threshold: float | None = Field(
+        default=None,
+        description=(
+            "Cosine similarity threshold for near-duplicate observation reconciliation "
+            "in claimed scopes (0.0-1.0; 1.0 disables)"
+        ),
+    )
+
+    @field_validator("consolidation_dedup_threshold", mode="before")
+    @classmethod
+    def _reject_non_numeric_dedup_threshold(cls, value: Any) -> Any:
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            raise ValueError("must be a number between 0.0 and 1.0")
+        return value
+
+    @field_validator("consolidation_dedup_threshold")
+    @classmethod
+    def _dedup_threshold_in_range(cls, value: float | None) -> float | None:
+        if value is not None and (not math.isfinite(value) or value < 0.0 or value > 1.0):
+            raise ValueError("must be a finite number between 0.0 and 1.0")
+        return value
 
 
 class StrictConsolidationScopePattern(ConsolidationScopePattern):

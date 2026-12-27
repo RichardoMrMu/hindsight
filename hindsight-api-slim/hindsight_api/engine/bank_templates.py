@@ -4,6 +4,7 @@ Shared by the HTTP import/export endpoints and by ``MemoryEngine``, which applie
 server's default template (``HINDSIGHT_API_DEFAULT_BANK_TEMPLATE``) to every new bank.
 """
 
+import math
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -140,6 +141,12 @@ class BankTemplateConfig(BaseModel):
     consolidation_llm_batch_size: int | None = Field(
         default=None, description="LLM batch size for observation consolidation"
     )
+    consolidation_dedup_threshold: float | None = Field(
+        default=None,
+        description=(
+            "Cosine similarity threshold for near-duplicate observation reconciliation (0.0-1.0; 1.0 disables)"
+        ),
+    )
     consolidation_source_facts_max_tokens: int | None = Field(
         default=None, description="Max tokens of source facts per consolidation batch"
     )
@@ -180,8 +187,9 @@ class BankTemplateConfig(BaseModel):
             '"tags_match" decides whether the scope may carry others ("all", the default) or not '
             '("exact"). The rules are alternatives: any one matching claims the scope. A strategy may '
             "set any of observations_mission, max_observations_per_scope, "
-            "consolidation_source_facts_max_tokens and "
-            "consolidation_source_facts_max_tokens_per_observation; each is optional. "
+            "consolidation_source_facts_max_tokens, "
+            "consolidation_source_facts_max_tokens_per_observation and "
+            "consolidation_dedup_threshold; each is optional. "
             "Exactly one strategy applies to a scope: the first in the list that claims it. "
             "Whatever that strategy leaves unset — and every scope no strategy claims — "
             "uses the bank-wide value; a later strategy never fills the gaps. "
@@ -312,6 +320,20 @@ class BankTemplateConfig(BaseModel):
         default=None,
         description="Memory Defense policy for this bank (validated against the DefensePolicy schema on write)",
     )
+
+    @field_validator("consolidation_dedup_threshold", mode="before")
+    @classmethod
+    def _reject_non_numeric_dedup_threshold(cls, value: Any) -> Any:
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            raise ValueError("consolidation_dedup_threshold must be a number between 0.0 and 1.0")
+        return value
+
+    @field_validator("consolidation_dedup_threshold")
+    @classmethod
+    def _validate_dedup_threshold_range(cls, value: float | None) -> float | None:
+        if value is not None and (not math.isfinite(value) or value < 0.0 or value > 1.0):
+            raise ValueError("consolidation_dedup_threshold must be a finite number between 0.0 and 1.0")
+        return value
 
     @model_validator(mode="after")
     def _sync_deprecated_page_trigger(self) -> "BankTemplateConfig":

@@ -37,6 +37,7 @@ NEW_FIELDS: list[tuple[str, object]] = [
     ("mcp_enabled_tools", ["list_banks", "get_bank_profile"]),
     ("mcp_server_instructions", "Read the house-rules document first."),
     ("consolidation_llm_batch_size", 11),
+    ("consolidation_dedup_threshold", 0.92),
     ("consolidation_source_facts_max_tokens", 2048),
     ("consolidation_source_facts_max_tokens_per_observation", 256),
     ("max_observations_per_scope", 13),

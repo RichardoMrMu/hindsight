@@ -121,6 +121,7 @@ async def test_hierarchical_fields_categorization():
     assert "retain_structured_chunk_size" in configurable
     assert "enable_observations" in configurable
     assert "consolidation_llm_batch_size" in configurable
+    assert "consolidation_dedup_threshold" in configurable
     assert "consolidation_source_facts_max_tokens" in configurable
     assert "consolidation_source_facts_max_tokens_per_observation" in configurable
     assert "observations_mission" in configurable
@@ -167,7 +168,7 @@ async def test_hierarchical_fields_categorization():
     assert "session_retention_days" in configurable
 
     # Verify count is correct
-    assert len(configurable) == 70
+    assert len(configurable) == 71
 
     # Verify credential fields (NEVER exposed)
     assert "llm_api_key" in credentials

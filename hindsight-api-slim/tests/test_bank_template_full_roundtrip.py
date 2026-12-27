@@ -102,6 +102,7 @@ _SAMPLE_VALUES: dict[str, Any] = {
     "reflect_kb_search_media_types": ["document", "text"],
     "reflect_kb_search_apply_tags": False,
     "consolidation_llm_batch_size": 11,
+    "consolidation_dedup_threshold": 0.92,
     "consolidation_source_facts_max_tokens": 2048,
     "consolidation_source_facts_max_tokens_per_observation": 256,
     "max_observations_per_scope": 13,

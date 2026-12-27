@@ -12,6 +12,7 @@ import asyncio
 import copy
 import json
 import logging
+import math
 from dataclasses import dataclass, fields, replace
 from functools import lru_cache
 from types import UnionType
@@ -631,6 +632,17 @@ class ConfigResolver:
 
         # Validate recall budget fields
         _validate_recall_budget_updates(normalized_updates)
+        dedup_threshold = normalized_updates.get("consolidation_dedup_threshold")
+        if dedup_threshold is not None and (
+            isinstance(dedup_threshold, bool)
+            or not isinstance(dedup_threshold, (int, float))
+            or not math.isfinite(dedup_threshold)
+            or dedup_threshold < 0.0
+            or dedup_threshold > 1.0
+        ):
+            raise ValueError(
+                f"consolidation_dedup_threshold must be a finite number between 0.0 and 1.0, got {dedup_threshold!r}"
+            )
         days = normalized_updates.get("session_retention_days")
         if days is not None and (isinstance(days, bool) or not isinstance(days, int) or days < 0):
             raise ValueError(f"session_retention_days ({days!r}) must be an integer >= 0 (0 keeps sessions forever)")
