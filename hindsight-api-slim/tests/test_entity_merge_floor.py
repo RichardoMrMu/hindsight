@@ -174,6 +174,69 @@ def test_cooccurrence_index_counts_degree_over_all_partners_not_just_named_ones(
     assert index.degree_by_name["iran"] == 1
 
 
+def test_cooccurrence_index_omits_entries_for_entities_outside_id_to_name():
+    """Rows touching hub partners outside ``id_to_name`` must still count toward the
+    named entity's degree, without populating ``by_entity`` entries for external UUIDs
+    that no scoring caller can ever query (#7916)."""
+    rows = [
+        {"entity_id_1": "user-id", "entity_id_2": "iran-id"},
+        {"entity_id_1": "ext-a", "entity_id_2": "ext-b"},
+        *(
+            {"entity_id_1": "user-id", "entity_id_2": f"unnamed-{i}"}
+            if i % 2 == 0
+            else {"entity_id_1": f"unnamed-{i}", "entity_id_2": "user-id"}
+            for i in range(100)
+        ),
+    ]
+    id_to_name = {"user-id": "user", "iran-id": "iran", "lonely-id": "lonely"}
+    index = _build_cooccurrence_index(rows, id_to_name)
+
+    assert set(index.by_entity) <= set(id_to_name)
+    assert index.by_entity["user-id"] == {"iran"}
+    assert index.by_entity["iran-id"] == {"user"}
+    assert index.by_entity.get("lonely-id", set()) == set()
+    assert index.degree_by_name == {"user": 101, "iran": 1, "lonely": 0}
+
+
+def test_cooccurrence_index_peak_memory_is_bounded_by_named_entities():
+    """High-degree hubs with tens of thousands of external partners must not allocate
+    per-partner sets or ``by_entity`` buckets for UUIDs outside ``id_to_name`` (#7916)."""
+    import tracemalloc
+
+    n_external = 20_000
+    rows = [{"entity_id_1": "hub-id", "entity_id_2": "cand-id"}] + [
+        {"entity_id_1": "hub-id", "entity_id_2": f"ext-{i:06d}"} for i in range(n_external)
+    ]
+    id_to_name = {"hub-id": "hub", "cand-id": "cand"}
+
+    tracemalloc.start()
+    try:
+        index = _build_cooccurrence_index(rows, id_to_name)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert index.degree_by_name == {"hub": n_external + 1, "cand": 1}
+    assert index.by_entity == {"hub-id": {"cand"}, "cand-id": {"hub"}}
+    assert peak_bytes < 512 * 1024, f"Expected O(|id_to_name|) peak RAM, got {peak_bytes:,} bytes"
+
+
+def test_cooccurrence_index_mid_merge_duplicate_names_and_self_loop():
+    """Mid-merge duplicate canonical names keep the larger degree, external-only named
+    entities do not crash lookup, and synthetic self-loops are ignored."""
+    rows = [
+        {"entity_id_1": "alice-1", "entity_id_2": "ext-1"},
+        {"entity_id_1": "alice-1", "entity_id_2": "ext-2"},
+        {"entity_id_1": "alice-1", "entity_id_2": "ext-3"},
+        {"entity_id_1": "alice-2", "entity_id_2": "ext-4"},
+        {"entity_id_1": "alice-1", "entity_id_2": "alice-1"},
+    ]
+    index = _build_cooccurrence_index(rows, {"alice-1": "alice", "alice-2": "alice"})
+
+    assert index.degree_by_name == {"alice": 3}
+    assert index.by_entity == {}
+
+
 @pytest.mark.asyncio
 async def test_scores_landing_exactly_on_the_threshold_agree_with_each_other():
     """0.6 used to mean "merge" or "don't" depending only on which signals produced it, because

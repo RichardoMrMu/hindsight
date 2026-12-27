@@ -169,22 +169,32 @@ def _build_cooccurrence_index(rows: list[Any], id_to_name: dict[str, str]) -> _C
     over exactly those ids (or over the whole bank), so they are. Degree is counted over *all*
     partners, including ones outside ``id_to_name``: it measures how indiscriminate an entity
     is, which is the whole point of the weighting in ``_cooccurrence_weight``.
+
+    Each row in ``entity_cooccurrences`` represents a unique undirected pair
+    (``PRIMARY KEY (entity_id_1, entity_id_2)`` with ``CHECK (entity_id_1 < entity_id_2)``),
+    so counting an integer degree per id in ``id_to_name`` and only populating ``by_entity``
+    when both endpoints are in ``id_to_name`` keeps memory O(|id_to_name|) rather than
+    allocating partner sets for every external UUID a hub entity touches (#7916).
     """
     index = _CooccurrenceIndex()
-    neighbours: dict[str, set[str]] = defaultdict(set)
+    degree_by_id: dict[str, int] = {}
     for row in rows:
         eid1, eid2 = row["entity_id_1"], row["entity_id_2"]
-        neighbours[eid1].add(eid2)
-        neighbours[eid2].add(eid1)
-        index.by_entity.setdefault(eid1, set())
-        index.by_entity.setdefault(eid2, set())
-        if eid2 in id_to_name:
-            index.by_entity[eid1].add(id_to_name[eid2])
-        if eid1 in id_to_name:
-            index.by_entity[eid2].add(id_to_name[eid1])
+        if eid1 == eid2:
+            continue
+        name1 = id_to_name.get(eid1)
+        name2 = id_to_name.get(eid2)
+        if name1 is not None:
+            degree_by_id[eid1] = degree_by_id.get(eid1, 0) + 1
+            if name2 is not None:
+                index.by_entity.setdefault(eid1, set()).add(name2)
+        if name2 is not None:
+            degree_by_id[eid2] = degree_by_id.get(eid2, 0) + 1
+            if name1 is not None:
+                index.by_entity.setdefault(eid2, set()).add(name1)
     for entity_id, name in id_to_name.items():
         # Same name from two ids can only happen mid-merge; keep the larger degree.
-        index.degree_by_name[name] = max(index.degree_by_name.get(name, 0), len(neighbours[entity_id]))
+        index.degree_by_name[name] = max(index.degree_by_name.get(name, 0), degree_by_id.get(entity_id, 0))
     return index
 
 
